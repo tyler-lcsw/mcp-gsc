@@ -114,6 +114,37 @@ By default, OAuth requests read-only Search Console access. Set `GSC_ALLOW_WRITE
 
 ---
 
+### Codex Plugin (Codex)
+
+Codex users can install `mcp-search-console` as a plugin from the personal Codex plugin marketplace:
+
+```bash
+codex plugin add mcp-search-console@personal
+```
+
+For Git-backed marketplace updates, refresh the marketplace first:
+
+```bash
+codex plugin marketplace upgrade <marketplace>
+```
+
+After any plugin install or update, start a new Codex thread so Codex reloads the plugin skills and MCP tools.
+
+The Codex plugin is self-contained. Its bundled `.mcp.json` launches the reviewed source from the plugin root with `uv run --frozen --project . python ./gsc_server.py`. It does **not** use `uvx`, and it does not pull the latest PyPI package at runtime.
+
+Configure one credential source with absolute paths:
+
+| Mode | Required env vars |
+|---|---|
+| OAuth | `GSC_OAUTH_CLIENT_SECRETS_FILE=/full/path/to/client_secrets.json` |
+| Service account | `GSC_CREDENTIALS_PATH=/full/path/to/service_account.json` and `GSC_SKIP_OAUTH=true` |
+
+The plugin keeps the same hardening defaults as the manual setup: `GSC_ALLOW_WRITE=false` and `GSC_ALLOW_DESTRUCTIVE=false`. Set `GSC_ALLOW_WRITE=true` only for non-destructive write tools such as sitemap submit. Set `GSC_ALLOW_DESTRUCTIVE=true` only when you intentionally need property delete or sitemap delete actions. If you change write/destructive flags after OAuth has cached a token, call `reauthenticate` so the token is minted with the intended scope.
+
+Once the plugin is loaded in a new Codex thread, ask Codex to "call `get_capabilities`" or use one of the bundled SEO skills.
+
+---
+
 ### Step 2 — Installation
 
 #### Option A — uvx (Recommended)

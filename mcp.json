@@ -1,9 +1,11 @@
 {
   "mcpServers": {
     "mcp-search-console": {
-      "command": "uvx",
-      "args": ["mcp-search-console==0.3.2"],
+      "cwd": ".",
+      "command": "uv",
+      "args": ["run", "--frozen", "--project", ".", "python", "./gsc_server.py"],
       "env": {
+        "MCP_TRANSPORT": "stdio",
         "GSC_CREDENTIALS_PATH": "",
         "GSC_OAUTH_CLIENT_SECRETS_FILE": "",
         "GSC_DATA_STATE": "all",

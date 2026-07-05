@@ -1,0 +1,46 @@
+{
+  "name": "mcp-search-console",
+  "version": "0.3.2+codex.20260705",
+  "description": "Self-contained Google Search Console MCP plugin for Codex with read-only defaults and explicit write gates.",
+  "author": {
+    "name": "Amin Foroutan and Tyler LCSW",
+    "url": "https://github.com/tyler-lcsw"
+  },
+  "homepage": "https://github.com/tyler-lcsw/mcp-gsc",
+  "repository": "https://github.com/tyler-lcsw/mcp-gsc",
+  "license": "MIT",
+  "keywords": [
+    "google-search-console",
+    "gsc",
+    "seo",
+    "indexing",
+    "mcp",
+    "codex"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Search Console MCP",
+    "shortDescription": "Query Google Search Console from Codex with safe defaults.",
+    "longDescription": "Search Console MCP gives Codex a local Google Search Console MCP server for first-party SEO performance, indexing, URL inspection, and sitemap workflows. It runs the bundled reviewed source with uv, defaults to read-only OAuth scope, and requires explicit environment opt-ins for write or destructive actions.",
+    "developerName": "Tyler LCSW",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "MCP",
+      "SEO",
+      "Google Search Console"
+    ],
+    "websiteURL": "https://github.com/tyler-lcsw/mcp-gsc",
+    "brandColor": "#2F6F5E",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png",
+    "defaultPrompt": [
+      "List my Search Console properties.",
+      "Audit indexing for a site.",
+      "Summarize GSC performance trends."
+    ],
+    "screenshots": []
+  }
+}

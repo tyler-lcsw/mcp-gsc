@@ -14,6 +14,12 @@ uv sync
 uv run python gsc_server.py
 ```
 
+## Codex plugin usage
+
+When installed as the `mcp-search-console` Codex plugin, the server runs from the plugin root through the bundled `.mcp.json` with `uv run --frozen --project . python ./gsc_server.py`. Keep this path self-contained: Codex plugin usage should run the reviewed bundled source, not `uvx` and not the latest PyPI package at runtime.
+
+After installing or updating the Codex plugin, start a new Codex thread so plugin skills and MCP tools are loaded for that thread.
+
 ## Auth
 
 Two modes, tried in order:
