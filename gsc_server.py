@@ -1,4 +1,5 @@
 from typing import Any, Dict, List, Optional
+import ipaddress
 import logging
 import os
 import json
@@ -39,6 +40,15 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("gsc-server")
 
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Return a boolean from a common truthy/falsey environment value."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.lower().strip() in ("true", "1", "yes", "on")
+
+
 def _expand_path(path: Optional[str]) -> Optional[str]:
     """Expand ``~`` and environment variables in a path, returning None for empty input.
 
@@ -74,22 +84,73 @@ if not OAUTH_CLIENT_SECRETS_FILE:
 # Token file path for storing OAuth tokens.
 # Stored in the user config directory so it survives uvx updates (which replace SCRIPT_DIR).
 # Override with GSC_CONFIG_DIR env var for Docker/power users.
-_CONFIG_DIR = os.environ.get("GSC_CONFIG_DIR") or user_config_dir("mcp-gsc")
-os.makedirs(_CONFIG_DIR, exist_ok=True)
-TOKEN_FILE = os.path.join(_CONFIG_DIR, "token.json")
+_CONFIG_DIR = _expand_path(os.environ.get("GSC_CONFIG_DIR")) or user_config_dir("mcp-gsc")
 
-# Silently migrate token from old location (SCRIPT_DIR) on first run after upgrade.
-# Existing users never need to re-authenticate.
-_OLD_TOKEN = os.path.join(SCRIPT_DIR, "token.json")
-if os.path.exists(_OLD_TOKEN) and not os.path.exists(TOKEN_FILE):
-    shutil.move(_OLD_TOKEN, TOKEN_FILE)
+
+def _ensure_private_config_dir(path: str) -> None:
+    """Create the config directory and keep OAuth token storage owner-only."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        logging.warning("Could not restrict permissions on config dir %s: %s", path, exc)
+
+
+def _restrict_file_permissions(path: str) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        logging.warning("Could not restrict permissions on token file %s: %s", path, exc)
+
+
+def _write_token_file(creds: Credentials) -> None:
+    """Write OAuth credentials with owner-only permissions."""
+    _ensure_private_config_dir(os.path.dirname(TOKEN_FILE))
+    tmp_path = f"{TOKEN_FILE}.tmp-{os.getpid()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as token:
+            token.write(creds.to_json())
+        os.replace(tmp_path, TOKEN_FILE)
+        _restrict_file_permissions(TOKEN_FILE)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+_ensure_private_config_dir(_CONFIG_DIR)
 
 # Environment variable to skip OAuth authentication
-SKIP_OAUTH = os.environ.get("GSC_SKIP_OAUTH", "").lower() in ("true", "1", "yes")
+SKIP_OAUTH = _env_flag("GSC_SKIP_OAUTH")
 
-# Safety flag for destructive operations (add_site, delete_site, delete_sitemap).
-# Default is false — set GSC_ALLOW_DESTRUCTIVE=true to enable these tools.
-ALLOW_DESTRUCTIVE = os.environ.get("GSC_ALLOW_DESTRUCTIVE", "false").lower() in ("true", "1", "yes")
+# Safety flags for write operations.
+# Default is read-only. Set GSC_ALLOW_WRITE=true for non-destructive writes such
+# as sitemap submission. Set GSC_ALLOW_DESTRUCTIVE=true for add/delete tools.
+ALLOW_DESTRUCTIVE = _env_flag("GSC_ALLOW_DESTRUCTIVE")
+ALLOW_WRITE = _env_flag("GSC_ALLOW_WRITE") or ALLOW_DESTRUCTIVE
+
+READONLY_SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
+WRITE_SCOPES = ["https://www.googleapis.com/auth/webmasters"]
+SCOPES = WRITE_SCOPES if ALLOW_WRITE else READONLY_SCOPES
+
+READONLY_TOKEN_FILE = os.path.join(_CONFIG_DIR, "token_readonly.json")
+WRITE_TOKEN_FILE = os.path.join(_CONFIG_DIR, "token_webmasters.json")
+TOKEN_FILE = WRITE_TOKEN_FILE if ALLOW_WRITE else READONLY_TOKEN_FILE
+
+# Silently migrate legacy full-scope tokens to the write-token path on first run
+# after upgrade. Read-only mode deliberately does not use legacy full-scope
+# tokens, so default users re-authenticate with least-privilege OAuth.
+_OLD_TOKEN = os.path.join(SCRIPT_DIR, "token.json")
+_LEGACY_CONFIG_TOKEN = os.path.join(_CONFIG_DIR, "token.json")
+for _legacy_token in (_LEGACY_CONFIG_TOKEN, _OLD_TOKEN):
+    if os.path.exists(_legacy_token) and not os.path.exists(WRITE_TOKEN_FILE):
+        shutil.move(_legacy_token, WRITE_TOKEN_FILE)
+        _restrict_file_permissions(WRITE_TOKEN_FILE)
+    elif os.path.exists(_legacy_token):
+        _restrict_file_permissions(_legacy_token)
 
 # Data state for search analytics queries.
 # "all"   → includes fresh/unconfirmed data, matches the GSC dashboard (default)
@@ -101,8 +162,6 @@ if _raw_data_state not in ("all", "final"):
         "Accepted values are 'all' (default, matches GSC dashboard) or 'final' (2-3 day lag)."
     )
 DATA_STATE = _raw_data_state
-
-SCOPES = ["https://www.googleapis.com/auth/webmasters"]
 
 def get_gsc_service():
     """
@@ -194,8 +253,7 @@ def get_gsc_service_oauth():
             try:
                 creds.refresh(Request())
                 # Save the refreshed credentials
-                with open(TOKEN_FILE, 'w') as token:
-                    token.write(creds.to_json())
+                _write_token_file(creds)
             except Exception as e:
                 # If refresh fails, delete the bad token and trigger new OAuth flow
                 if os.path.exists(TOKEN_FILE):
@@ -217,8 +275,7 @@ def get_gsc_service_oauth():
             creds = flow.run_local_server(port=0)
             
             # Save the credentials for future use
-            with open(TOKEN_FILE, 'w') as token:
-                token.write(creds.to_json())
+            _write_token_file(creds)
     
     # Build and return the service
     return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
@@ -259,14 +316,22 @@ async def get_capabilities() -> str:
     # Check auth status
     try:
         get_gsc_service()
-        auth_status = "✅ Authenticated — ready to use all tools."
+        auth_status = "✅ Authenticated."
     except Exception as e:
         auth_status = f"❌ Not authenticated — call the 'reauthenticate' tool first to open a browser login window.\nDetails: {e}"
+
+    access_mode = "write" if ALLOW_WRITE else "read-only"
+    destructive_status = "enabled" if ALLOW_DESTRUCTIVE else "disabled"
 
     return f"""Google Search Console MCP Server
 
 AUTH STATUS:
 {auth_status}
+
+ACCESS MODE:
+  - OAuth scope mode: {access_mode}
+  - Non-destructive writes: {'enabled' if ALLOW_WRITE else 'disabled'} (set GSC_ALLOW_WRITE=true to enable)
+  - Destructive tools: {destructive_status} (set GSC_ALLOW_DESTRUCTIVE=true to enable)
 
 GETTING STARTED:
 1. If not authenticated, call the 'reauthenticate' tool to complete OAuth login.
@@ -297,7 +362,7 @@ URL Inspection & Indexing:
 Sitemaps:
   - get_sitemaps: List all sitemaps for a site
   - list_sitemaps_enhanced: Detailed sitemap info including errors and warnings
-  - manage_sitemaps: Submit or delete sitemaps (requires GSC_ALLOW_DESTRUCTIVE=true for delete)
+  - manage_sitemaps: Submit or delete sitemaps (requires GSC_ALLOW_WRITE=true for submit, GSC_ALLOW_DESTRUCTIVE=true for delete)
 
 Destructive (disabled by default, set GSC_ALLOW_DESTRUCTIVE=true to enable):
   - add_site: Add a new property to GSC
@@ -1485,6 +1550,12 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         sitemap_url: The full URL of the sitemap to submit
     """
+    if not ALLOW_WRITE:
+        return (
+            "Safety: submit_sitemap modifies your GSC account by submitting or resubmitting "
+            "a sitemap. Set GSC_ALLOW_WRITE=true in your environment to enable sitemap "
+            "submission. GSC_ALLOW_DESTRUCTIVE=true also enables writes."
+        )
     try:
         service = get_gsc_service()
         
@@ -1658,8 +1729,7 @@ async def reauthenticate() -> str:
         creds = flow.run_local_server(port=0)
 
         # Save the new credentials for future use
-        with open(TOKEN_FILE, "w") as token:
-            token.write(creds.to_json())
+        _write_token_file(creds)
 
         msg = "Successfully authenticated with a new Google account."
         if token_deleted:
@@ -1668,6 +1738,32 @@ async def reauthenticate() -> str:
 
     except Exception as e:
         return f"Error during reauthentication: {str(e)}"
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _configure_network_transport(host: str, port: int) -> None:
+    allow_unsafe_remote = _env_flag("MCP_ALLOW_UNSAFE_REMOTE")
+    if not _is_loopback_host(host) and not allow_unsafe_remote:
+        raise ValueError(
+            "Refusing to start MCP SSE/http transport on a non-loopback host without "
+            "an application-layer auth boundary. Use MCP_HOST=127.0.0.1 for local "
+            "clients, or set MCP_ALLOW_UNSAFE_REMOTE=true only in a trusted, "
+            "firewalled environment."
+        )
+
+    mcp.settings.host = host
+    mcp.settings.port = port
 
 
 def main():
@@ -1682,17 +1778,7 @@ def main():
     if transport == "stdio":
         mcp.run(transport="stdio")
     elif transport in {"sse", "http"}:
-        # mcp SDK >= 1.27 removed the host/port kwargs from run() (they must be
-        # set on mcp.settings instead) and enabled DNS-rebinding protection with
-        # a Host allowlist of localhost only — which 421s the remote/Docker
-        # binding the operator explicitly opted into via MCP_HOST. Disable that
-        # check for the documented remote path. See issues #30 and #33.
-        mcp.settings.host = host
-        mcp.settings.port = port
-        try:
-            mcp.settings.transport_security.enable_dns_rebinding_protection = False
-        except Exception:
-            pass
+        _configure_network_transport(host, port)
         mcp.run(transport="sse")
     else:
         raise ValueError(

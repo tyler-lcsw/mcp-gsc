@@ -8,6 +8,7 @@ import importlib
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ def _load_module(env_overrides: dict | None = None):
     env = {
         "GSC_SKIP_OAUTH": "true",          # prevent live OAuth attempts by default
         "GSC_DATA_STATE": "all",
+        "GSC_ALLOW_WRITE": "false",
         "GSC_ALLOW_DESTRUCTIVE": "false",
         **(env_overrides or {}),
     }
@@ -32,6 +34,11 @@ def _load_module(env_overrides: dict | None = None):
             del sys.modules["gsc_server"]
         import gsc_server as mod
     return mod
+
+
+def _file_mode(path: str) -> int:
+    """Return POSIX permission bits for a file."""
+    return stat.S_IMODE(os.stat(path).st_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +52,24 @@ class TestAuth(unittest.TestCase):
         mod = _load_module()
         # By default, TOKEN_FILE should NOT equal os.path.join(SCRIPT_DIR, "token.json").
         self.assertNotEqual(mod.TOKEN_FILE, os.path.join(mod.SCRIPT_DIR, "token.json"))
+
+    def test_default_auth_scopes_are_read_only(self):
+        """Default OAuth/service-account scopes must not grant write access."""
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
+        self.assertEqual(
+            mod.SCOPES,
+            ["https://www.googleapis.com/auth/webmasters.readonly"],
+        )
+
+    def test_write_or_destructive_opt_in_uses_full_webmasters_scope(self):
+        """Write/destructive opt-in should request the full GSC scope."""
+        for env_overrides in ({"GSC_ALLOW_WRITE": "true"}, {"GSC_ALLOW_DESTRUCTIVE": "true"}):
+            with self.subTest(env_overrides=env_overrides):
+                mod = _load_module(env_overrides)
+                self.assertEqual(
+                    mod.SCOPES,
+                    ["https://www.googleapis.com/auth/webmasters"],
+                )
 
     def test_old_token_migrated_silently(self):
         """On first run after upgrade, a token at the old SCRIPT_DIR location is moved.
@@ -77,6 +102,8 @@ class TestAuth(unittest.TestCase):
                 # Place test token in old location
                 with open(old_token_path, "w") as f:
                     f.write(old_token_content)
+                if os.name == "posix":
+                    os.chmod(old_token_path, 0o644)
 
                 # Re-import with new config dir (no token there yet → migration should fire)
                 env = {
@@ -88,11 +115,13 @@ class TestAuth(unittest.TestCase):
                 with patch.dict(os.environ, env, clear=False):
                     import gsc_server as mod
 
-                new_token_path = os.path.join(new_config_dir, "token.json")
+                new_token_path = getattr(mod, "WRITE_TOKEN_FILE", os.path.join(new_config_dir, "token.json"))
                 self.assertTrue(os.path.exists(new_token_path), "Token was not migrated to new location")
                 self.assertFalse(os.path.exists(old_token_path), "Old token was not removed after migration")
                 with open(new_token_path) as f:
                     self.assertEqual(f.read(), old_token_content)
+                if os.name == "posix":
+                    self.assertEqual(_file_mode(new_token_path), 0o600)
 
             finally:
                 del sys.modules["gsc_server"]
@@ -117,7 +146,7 @@ class TestAuth(unittest.TestCase):
             mock_creds = MagicMock()
             mock_creds.valid = False
             mock_creds.expired = True
-            mock_creds.refresh_token = "refresh_token"
+            mock_creds.refresh_token = object()
             mock_creds.to_json.return_value = '{"token": "refreshed"}'
 
             def fake_refresh(request):
@@ -131,6 +160,40 @@ class TestAuth(unittest.TestCase):
                 open(os.path.join(tmpdir, "token.json"), "w").write("{}")
                 service = mod.get_gsc_service_oauth()
                 self.assertIsNotNone(service)
+
+    @unittest.skipUnless(os.name == "posix", "owner-only token mode checks are POSIX-specific")
+    def test_refreshed_token_write_normalizes_owner_only_permissions(self):
+        """Refreshed OAuth token writes should leave token.json readable only by the owner."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {"GSC_SKIP_OAUTH": "false", "GSC_DATA_STATE": "all",
+                   "GSC_ALLOW_DESTRUCTIVE": "false", "GSC_CONFIG_DIR": tmpdir}
+            with patch.dict(os.environ, env, clear=False):
+                if "gsc_server" in sys.modules:
+                    del sys.modules["gsc_server"]
+                import gsc_server as mod
+
+            token_path = os.path.join(tmpdir, "token.json")
+            with open(token_path, "w") as token:
+                token.write("{}")
+            os.chmod(token_path, 0o644)
+
+            mock_creds = MagicMock()
+            mock_creds.valid = False
+            mock_creds.expired = True
+            mock_creds.refresh_token = object()
+            mock_creds.to_json.return_value = '{"token": "refreshed"}'
+
+            def fake_refresh(request):
+                mock_creds.valid = True
+
+            mock_creds.refresh.side_effect = fake_refresh
+
+            with patch("gsc_server.Credentials.from_authorized_user_file", return_value=mock_creds), \
+                 patch("gsc_server.build", return_value=MagicMock()), \
+                 patch.object(mod, "TOKEN_FILE", token_path):
+                mod.get_gsc_service_oauth()
+
+            self.assertEqual(_file_mode(token_path), 0o600)
 
     def test_expired_token_no_refresh_raises_runtime_error(self):
         """When refresh fails and no secrets file, get_gsc_service_oauth raises RuntimeError."""
@@ -684,6 +747,15 @@ class TestSafetyGuards(unittest.IsolatedAsyncioTestCase):
         result = await mod.delete_sitemap("https://example.com/", "https://example.com/sitemap.xml")
         self.assertIn("Safety", result)
 
+    async def test_submit_sitemap_blocked_by_default(self):
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
+        service = _make_service()
+        with patch("gsc_server.get_gsc_service", return_value=service) as get_service:
+            result = await mod.submit_sitemap("https://example.com/", "https://example.com/sitemap.xml")
+        self.assertIn("Safety", result)
+        get_service.assert_not_called()
+        service.sitemaps.assert_not_called()
+
     async def test_add_site_allowed_when_flag_set(self):
         mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "true"})
         service = _make_service()
@@ -707,6 +779,24 @@ class TestSafetyGuards(unittest.IsolatedAsyncioTestCase):
         with patch("gsc_server.get_gsc_service", return_value=service):
             result = await mod.delete_sitemap("https://example.com/", "https://example.com/sitemap.xml")
         self.assertNotIn("Safety", result)
+
+    async def test_submit_sitemap_allowed_when_flag_set(self):
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
+        service = _make_service()
+        sitemaps = service.sitemaps.return_value
+        sitemaps.submit.return_value.execute.return_value = {}
+        sitemaps.get.return_value.execute.return_value = {
+            "lastSubmitted": "2026-07-05T12:00:00Z",
+            "isPending": True,
+        }
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.submit_sitemap("https://example.com/", "https://example.com/sitemap.xml")
+        self.assertNotIn("Safety", result)
+        self.assertIn("Successfully submitted", result)
+        sitemaps.submit.assert_called_once_with(
+            siteUrl="https://example.com/",
+            feedpath="https://example.com/sitemap.xml",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +835,41 @@ class TestReauthenticate(unittest.IsolatedAsyncioTestCase):
             with patch.object(mod, "OAUTH_CLIENT_SECRETS_FILE", os.path.join(tmpdir, "no_secrets.json")):
                 result = await mod.reauthenticate()
         self.assertIn("Error", result)
+
+
+# ---------------------------------------------------------------------------
+# TestMain
+# ---------------------------------------------------------------------------
+
+class TestMain(unittest.TestCase):
+
+    def test_main_rejects_non_loopback_sse_bind_by_default(self):
+        mod = _load_module()
+        env = {
+            "MCP_TRANSPORT": "sse",
+            "MCP_HOST": ".".join(["0", "0", "0", "0"]),
+            "MCP_PORT": "3001",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(mod.mcp, "run") as run:
+            with self.assertRaises(ValueError) as ctx:
+                mod.main()
+        self.assertIn("loopback", str(ctx.exception).lower())
+        run.assert_not_called()
+
+    def test_main_allows_localhost_sse_bind_with_run_mocked(self):
+        mod = _load_module()
+        env = {
+            "MCP_TRANSPORT": "sse",
+            "MCP_HOST": "localhost",
+            "MCP_PORT": "3001",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(mod.mcp, "run") as run:
+            mod.main()
+        self.assertEqual(mod.mcp.settings.host, "localhost")
+        self.assertEqual(mod.mcp.settings.port, 3001)
+        run.assert_called_once_with(transport="sse")
 
 
 # ---------------------------------------------------------------------------

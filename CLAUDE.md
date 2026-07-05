@@ -18,23 +18,30 @@ uv run python gsc_server.py
 
 Two modes, tried in order:
 
-1. **OAuth (default):** Place `client_secrets.json` in the repo root. On first run, a browser window opens for Google login. Token saved to `token.json` (gitignored), auto-refreshes when expired.
-2. **Service account:** Set `GSC_CREDENTIALS_PATH` to the path of your service account JSON key file.
+1. **OAuth (default):** Place `client_secrets.json` in the repo root. On first run, a browser window opens for Google login. Default scope is read-only. Tokens are saved to the platform user config dir as scope-specific files, auto-refreshing when expired.
+2. **Service account:** Set `GSC_CREDENTIALS_PATH` to the path of your service account JSON key file. Grant the service account the least GSC property access required; Full access is only appropriate when destructive tools are enabled.
 
 Set `GSC_SKIP_OAUTH=true` to force service account mode and skip OAuth entirely.
+
+Treat OAuth tokens, OAuth client secrets, and service account JSON keys as secrets. Keep the config directory private to the local OS user (`0700` directory and `0600` files on POSIX systems), and never commit these files.
 
 ## Key environment variables
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_TRANSPORT` | `stdio` | Set to `sse` for remote/Docker/network use |
-| `MCP_HOST` | `127.0.0.1` | Host to bind when `MCP_TRANSPORT=sse` |
+| `MCP_TRANSPORT` | `stdio` | Set to `sse` only for localhost HTTP/SSE or protected private transport |
+| `MCP_HOST` | `127.0.0.1` | Host to bind when `MCP_TRANSPORT=sse`; keep localhost by default |
 | `MCP_PORT` | `3001` | Port to bind when `MCP_TRANSPORT=sse` |
+| `MCP_ALLOW_UNSAFE_REMOTE` | `false` | High-risk override required for non-loopback SSE/http binds |
 | `GSC_DATA_STATE` | `all` | `all` = matches GSC dashboard; `final` = confirmed data only (2–3 day lag) |
-| `GSC_ALLOW_DESTRUCTIVE` | `false` | Set `true` to enable `add_site`, `delete_site`, `delete_sitemap` |
+| `GSC_ALLOW_WRITE` | `false` | Set `true` to request write OAuth scope and enable non-destructive write tools such as `submit_sitemap` and `manage_sitemaps` submit |
+| `GSC_ALLOW_DESTRUCTIVE` | `false` | Set `true` to enable destructive tools such as `delete_site` and `delete_sitemap`; destructive mode also uses write-capable scope |
+| `GSC_CONFIG_DIR` | platform user config dir | Directory for cached OAuth token storage |
 | `GSC_CREDENTIALS_PATH` | — | Path to service account JSON key file |
 | `GSC_OAUTH_CLIENT_SECRETS_FILE` | `client_secrets.json` | Path to OAuth client secrets file |
 | `GSC_SKIP_OAUTH` | `false` | Set `true` to skip OAuth and use service account only |
+
+`submit_sitemap` is a write action even though it is not destructive. If OAuth env vars change after a token is cached, run `reauthenticate` so the token has the intended scope.
 
 ## Adding a new tool
 
@@ -42,6 +49,7 @@ Set `GSC_SKIP_OAUTH=true` to force service account mode and skip OAuth entirely.
 2. Use `get_gsc_service()` for auth — it handles OAuth and service account automatically
 3. Return `json.dumps(result)` not formatted text strings (LLMs work better with structured data)
 4. Handle `HttpError` and return a plain string error message on failure
+5. Gate write tools with `GSC_ALLOW_WRITE`; gate destructive tools with `GSC_ALLOW_DESTRUCTIVE`
 
 ```python
 @mcp.tool()
@@ -69,7 +77,9 @@ No credentials needed — all Google API calls are mocked with `unittest.mock`.
 
 ```bash
 docker build -t mcp-gsc .
-docker run -e MCP_TRANSPORT=sse -e MCP_PORT=3001 \
+docker run -e MCP_TRANSPORT=sse -e MCP_HOST=127.0.0.1 -e MCP_PORT=3001 \
   -v /path/to/client_secrets.json:/app/client_secrets.json \
-  -p 3001:3001 mcp-gsc
+  -p 127.0.0.1:3001:3001 mcp-gsc
 ```
+
+Do not bind SSE to `0.0.0.0` or publish the port publicly unless `MCP_ALLOW_UNSAFE_REMOTE=true` is set intentionally and an explicit authenticated network boundary, TLS, and firewall/private-network controls are in place.

@@ -21,7 +21,7 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 **Property Management**
 - See all your GSC properties in one place
 - Get verification details and ownership information
-- Add or remove properties from your account
+- Add or remove properties only after explicit destructive opt-in
 
 **Search Analytics & Reporting**
 - Discover which queries bring visitors to your site
@@ -36,7 +36,7 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 **Sitemap Management**
 - View all sitemaps and their status
-- Submit new sitemaps
+- Submit new sitemaps only after explicit write opt-in
 - Check for errors or warnings
 
 ---
@@ -58,10 +58,12 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 | `check_indexing_issues` | Check multiple URLs for indexing problems | Site URL, list of URLs |
 | `get_sitemaps` | Lists all sitemaps for a site | Site URL |
 | `list_sitemaps_enhanced` | Detailed sitemap info including errors and warnings | Site URL |
-| `manage_sitemaps` | Submit or delete sitemaps | Site URL, action |
+| `manage_sitemaps` | List or inspect sitemaps by default; submit requires write opt-in; delete requires destructive opt-in | Site URL, action |
 | `reauthenticate` | Re-run the OAuth browser login (switch accounts) | Nothing |
 
 *Ask your AI assistant to "call get_capabilities" for the full list of all 20 tools.*
+
+Security defaults: OAuth uses the read-only Search Console scope unless you explicitly opt into write access. `submit_sitemap` and `manage_sitemaps` with `action=submit` are write actions; delete operations require the separate destructive opt-in.
 
 ---
 
@@ -89,6 +91,8 @@ You need credentials before configuring any client. Pick one method:
 
 On first use, a browser window will open asking you to sign in to your Google account. After that, the token is saved and no browser interaction is needed again.
 
+By default, OAuth requests read-only Search Console access. Set `GSC_ALLOW_WRITE=true` only when you need non-destructive write tools such as `submit_sitemap` or `manage_sitemaps` with `action=submit`. Set `GSC_ALLOW_DESTRUCTIVE=true` only for property add/delete actions or destructive sitemap deletion; destructive mode also requires write-capable scope. If you change these settings after authenticating, run `reauthenticate` so the cached token is minted with the intended scope.
+
 #### Option B — Service Account (For automation or team use)
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create or select a project
@@ -96,7 +100,7 @@ On first use, a browser window will open asking you to sign in to your Google ac
 3. Go to [Credentials](https://console.cloud.google.com/apis/credentials) → Create Credentials → **Service Account**
 4. Go to the Keys tab → Add Key → Create new key → JSON → Download
 5. Save the file somewhere permanent (e.g. `~/Documents/service_account.json`)
-6. Add the service account email to your GSC property: Search Console → Settings → Users and permissions → Add user → Full access
+6. Add the service account email to your GSC property: Search Console → Settings → Users and permissions → Add user. Use the least access that fits your use case; grant Full access only when enabling write or destructive tools.
 
 #### 🎥 Watch the step-by-step setup tutorial for this section
 
@@ -114,7 +118,7 @@ On first use, a browser window will open asking you to sign in to your Google ac
 
 #### Option A — uvx (Recommended)
 
-No cloning, no Python installation, no virtual environments. `uvx` downloads and runs the server automatically and keeps it up to date.
+No cloning, no Python installation, no virtual environments. `uvx` downloads and runs the pinned reviewed server package version. Update the version pin intentionally when you are ready to review a newer release.
 
 **Install uv** — open Terminal and run all three commands in order:
 
@@ -150,9 +154,11 @@ OAuth:
   "mcpServers": {
     "gscServer": {
       "command": "/FULL/PATH/TO/uvx",
-      "args": ["mcp-search-console"],
+      "args": ["mcp-search-console==0.3.2"],
       "env": {
-        "GSC_OAUTH_CLIENT_SECRETS_FILE": "/full/path/to/client_secrets.json"
+        "GSC_OAUTH_CLIENT_SECRETS_FILE": "/full/path/to/client_secrets.json",
+        "GSC_ALLOW_WRITE": "false",
+        "GSC_ALLOW_DESTRUCTIVE": "false"
       }
     }
   }
@@ -165,10 +171,12 @@ Service Account:
   "mcpServers": {
     "gscServer": {
       "command": "/FULL/PATH/TO/uvx",
-      "args": ["mcp-search-console"],
+      "args": ["mcp-search-console==0.3.2"],
       "env": {
         "GSC_CREDENTIALS_PATH": "/full/path/to/service_account.json",
-        "GSC_SKIP_OAUTH": "true"
+        "GSC_SKIP_OAUTH": "true",
+        "GSC_ALLOW_WRITE": "false",
+        "GSC_ALLOW_DESTRUCTIVE": "false"
       }
     }
   }
@@ -187,9 +195,11 @@ OAuth:
   "mcpServers": {
     "gscServer": {
       "command": "/FULL/PATH/TO/uvx",
-      "args": ["mcp-search-console"],
+      "args": ["mcp-search-console==0.3.2"],
       "env": {
-        "GSC_OAUTH_CLIENT_SECRETS_FILE": "/full/path/to/client_secrets.json"
+        "GSC_OAUTH_CLIENT_SECRETS_FILE": "/full/path/to/client_secrets.json",
+        "GSC_ALLOW_WRITE": "false",
+        "GSC_ALLOW_DESTRUCTIVE": "false"
       }
     }
   }
@@ -206,18 +216,18 @@ OAuth:
 ```toml
 [mcp_servers.gscServer]
 command = "/FULL/PATH/TO/uvx"
-args = ["mcp-search-console"]
+args = ["mcp-search-console==0.3.2"]
 enabled = true
-env = { GSC_OAUTH_CLIENT_SECRETS_FILE = "/full/path/to/client_secrets.json" }
+env = { GSC_OAUTH_CLIENT_SECRETS_FILE = "/full/path/to/client_secrets.json", GSC_ALLOW_WRITE = "false", GSC_ALLOW_DESTRUCTIVE = "false" }
 ```
 
 Service Account:
 ```toml
 [mcp_servers.gscServer]
 command = "/FULL/PATH/TO/uvx"
-args = ["mcp-search-console"]
+args = ["mcp-search-console==0.3.2"]
 enabled = true
-env = { GSC_CREDENTIALS_PATH = "/full/path/to/service_account.json", GSC_SKIP_OAUTH = "true" }
+env = { GSC_CREDENTIALS_PATH = "/full/path/to/service_account.json", GSC_SKIP_OAUTH = "true", GSC_ALLOW_WRITE = "false", GSC_ALLOW_DESTRUCTIVE = "false" }
 ```
 
 ---
@@ -315,7 +325,17 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 | `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to your service account JSON key. Always required when using `uvx`. |
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
-| `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable add/delete site and delete sitemap tools |
+| `GSC_ALLOW_WRITE` | No | `false` | Set to `"true"` to request write OAuth scope and enable non-destructive write tools such as `submit_sitemap` and `manage_sitemaps` with `action=submit` |
+| `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable destructive tools such as `delete_site` and `delete_sitemap`; destructive mode also uses write-capable scope |
+| `GSC_CONFIG_DIR` | No | Platform user config dir | Directory for cached OAuth token storage; keep it private to the local OS user |
+
+---
+
+## Token and Credential File Storage
+
+OAuth tokens are cached in the platform user config directory, or in `GSC_CONFIG_DIR` when that override is set. Tokens are scope-specific (`token_readonly.json` for read-only mode and `token_webmasters.json` for write-capable mode). Treat token files, OAuth client secrets, and service account JSON files as secrets: do not commit them, do not share them, and keep them readable only by the local OS user running the MCP server.
+
+On macOS/Linux, use a private config directory and token file, for example `chmod 700 <config-dir>` and `chmod 600 <config-dir>/token_*.json`. Use the same `0600` file permission expectation for service account keys and OAuth client secret JSON files.
 
 ---
 
@@ -402,31 +422,47 @@ The MCP server runs locally on your machine. It only works in the **Claude Deskt
 
 ---
 
-## Safety: Destructive Operations
+## Safety: Write and Destructive Operations
 
-By default, `add_site`, `delete_site`, and `delete_sitemap` are disabled. To enable them:
+By default, OAuth is read-only and all write-capable tools are disabled.
+
+To enable non-destructive write access, such as submitting a sitemap:
 
 ```json
+"GSC_ALLOW_WRITE": "true"
+```
+
+`submit_sitemap` and `manage_sitemaps` with `action=submit` are write operations, even though they do not delete data.
+
+To enable destructive actions, set the destructive opt-in. Including the write opt-in makes the intended scope explicit:
+
+```json
+"GSC_ALLOW_WRITE": "true",
 "GSC_ALLOW_DESTRUCTIVE": "true"
 ```
+
+Use destructive mode only with trusted local clients. If you change these env vars after authenticating with OAuth, call `reauthenticate` so the cached token uses the intended scope.
 
 ---
 
 ## Remote Deployment & Docker (Advanced)
 
-The standard setup runs the server locally. This section is only for users who want to run it on a remote server or in a container.
+The standard setup runs the server over local stdio. HTTP/SSE exposes an MCP endpoint and should stay localhost-only unless you put a separate authenticated transport, private network, or reverse proxy in front of it.
 
-### HTTP Transport
+### HTTP/SSE Transport
 
 ```bash
-MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=3001 python gsc_server.py
+MCP_TRANSPORT=sse MCP_HOST=127.0.0.1 MCP_PORT=3001 python gsc_server.py
 ```
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_TRANSPORT` | `stdio` | Set to `sse` for network/remote use |
-| `MCP_HOST` | `127.0.0.1` | Host to bind |
+| `MCP_TRANSPORT` | `stdio` | Set to `sse` only for local HTTP/SSE access or for a protected private transport |
+| `MCP_HOST` | `127.0.0.1` | Host to bind. Keep the default unless you have an authenticated network boundary |
 | `MCP_PORT` | `3001` | Port to bind |
+| `MCP_ALLOW_UNSAFE_REMOTE` | `false` | High-risk override required for non-loopback SSE/http binds |
+
+High-risk override: binding to all interfaces with `MCP_HOST=0.0.0.0` and `MCP_ALLOW_UNSAFE_REMOTE=true`, or publishing the port publicly, can expose Search Console tools to the network. Only do this behind explicit authentication, TLS, and firewall/private-network controls.
 
 ### Docker
 
@@ -435,11 +471,11 @@ docker build -t mcp-gsc .
 
 docker run \
   -e MCP_TRANSPORT=sse \
-  -e MCP_HOST=0.0.0.0 \
+  -e MCP_HOST=127.0.0.1 \
   -e MCP_PORT=3001 \
   -e GSC_CREDENTIALS_PATH=/app/credentials.json \
   -v /path/to/credentials.json:/app/credentials.json \
-  -p 3001:3001 \
+  -p 127.0.0.1:3001:3001 \
   mcp-gsc
 ```
 
